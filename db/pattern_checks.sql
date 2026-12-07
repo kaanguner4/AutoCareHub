@@ -1,6 +1,6 @@
 -- Pattern checks for the synthetic AutoCare Türkiye data: one query per demo pattern of the ACH brief.
--- Read-only; run as sqlbuddy_ro, e.g.
---   docker compose exec -T -e PGPASSWORD=... db psql -h localhost -U sqlbuddy_ro -d autocare < db/pattern_checks.sql
+-- Read-only; run as loquein_ro, e.g.
+--   docker compose exec -T -e PGPASSWORD=... db psql -h localhost -U loquein_ro -d autocare < db/pattern_checks.sql
 \pset footer off
 
 \echo '== 1. Seasonality: labour lines per calendar month, full years 2023-2025 (tyres Apr+Nov, AC May-Jun, battery Dec-Jan)'
