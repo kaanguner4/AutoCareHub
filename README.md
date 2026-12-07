@@ -80,7 +80,7 @@ Target: Ubuntu 24.04 VM. Details and the Cloudflare tunnel follow in ACH-3.
 4. Generate and load the data: `python3 -m venv seed/.venv`, install `seed/requirements.txt`,
    `seed/.venv/bin/python seed/generate.py`, `seed/load.sh --yes` (target: under 5 minutes).
 5. `docker compose up -d --build`; check `curl -fsS http://127.0.0.1:3000/health`.
-6. The SQLBuddy Appliance joins `autocare_shared` and connects to `autocare-db:5432` as `sqlbuddy_ro`.
+6. The SQLBuddy Appliance joins `autocare_shared` and connects to `autocare-db:5432` as `loquein_ro`.
 
 ## Database (v2)
 
@@ -90,7 +90,7 @@ No real people, companies, plates or tax numbers.
 | Path | What |
 | --- | --- |
 | `db/schema.sql` | 22 tables with keys, FKs, CHECKs, indexes on FK and date columns, `COMMENT ON` every table and column |
-| `db/roles.sql` | `autocare_app` (DML on the app tables) and `sqlbuddy_ro` (SELECT only); passwords from the environment |
+| `db/roles.sql` | `autocare_app` (DML on the app tables) and `loquein_ro` (SELECT only); passwords from the environment |
 | `db/pattern_checks.sql` | one query per built-in pattern (seasonality, price rises, Çankaya, Bornova, overdue fleets, stock, campaign, growth) |
 | `seed/generate.py` | data generator (Python 3.12, Faker `tr_TR`), writes gzip COPY files to `seed/out/` (git-ignored) |
 | `seed/load.sh` | (re)creates the `autocare` database in the `db` container and loads everything |
@@ -119,13 +119,13 @@ The database has no published port. To query it from the host:
 ```bash
 docker compose exec db psql -U postgres -d autocare
 # as the read-only role, over a password login:
-docker compose exec -e PGPASSWORD=<sqlbuddy_ro password> db psql -h localhost -U sqlbuddy_ro -d autocare < db/pattern_checks.sql
+docker compose exec -e PGPASSWORD=<loquein_ro password> db psql -h localhost -U loquein_ro -d autocare < db/pattern_checks.sql
 ```
 
 Volumes: 12 branches, 182 employees, 25,000 customers (15% fleet), 32,000 vehicles, 60 services, 800 parts,
 25 suppliers, ~200k appointments, ~160k work orders, ~590k work order lines, ~159k invoices, ~40k reviews,
 plus purchasing and a stock ledger (`stock_levels` = sum of `stock_movements`). About 360 MB in PostgreSQL.
-The SQLBuddy Appliance reads it as `sqlbuddy_ro` at `autocare-db:5432` on the network `autocare_shared`.
+The SQLBuddy Appliance reads it as `loquein_ro` at `autocare-db:5432` on the network `autocare_shared`.
 
 ## Original course project (v1)
 
