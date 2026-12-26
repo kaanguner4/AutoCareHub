@@ -4,7 +4,11 @@
 Writes one PostgreSQL COPY text file per table (gzip) and a manifest into seed/out/,
 which seed/load.sh loads.
 
-    seed/.venv/bin/python seed/generate.py
+    seed/.venv/bin/python seed/generate.py                        # data up to 15 November 2026
+    seed/.venv/bin/python seed/generate.py --as-of 2027-01-01     # the same data, continued to that day
+
+With --as-of the data of the default run is built first, unchanged, and then continued day by day from
+separate random streams (see "continuation" below), so existing rows keep their ids and values.
 
 Needs SEED_DEMO_PASSWORD (from the environment or the repo's .env): the six demo web logins
 (DEMO_* below) get the bcrypt hash of that password; all other seeded logins cannot sign in. Same seed + same password -> byte-identical output.
@@ -12,6 +16,7 @@ All people, companies, phone numbers, e-mails, plates and tax numbers are synthe
 """
 from __future__ import annotations
 
+import argparse
 import bisect
 import gzip
 import heapq
@@ -47,7 +52,8 @@ LEGACY_CUSTOMER_SHARE = 0.30               # migrated from the old system, creat
 
 # ======================================================================= patterns
 YEARLY_GROWTH = 0.15
-PRICE_RISE = {2024: 1.55, 2025: 1.48, 2026: 1.42}  # January list-price factor (Turkish inflation)
+PRICE_RISE = {2024: 1.55, 2025: 1.48, 2026: 1.42, 2027: 1.36}  # January list-price factor (Turkish
+                                           # inflation); 2027 is used by --as-of only
 VAT_CHANGE_ON, VAT_OLD_PCT, VAT_NEW_PCT = date(2023, 7, 10), 18, 20
 
 MONTH_VOLUME = (0.85, 0.85, 1.00, 1.15, 1.10, 1.05, 0.95, 0.85, 1.00, 1.05, 1.15, 0.95)
@@ -97,6 +103,22 @@ CAMPAIGNS = [
     ("Yaz Lastiği Fırsatı 2026", date(2026, 4, 6), date(2026, 4, 19), 10, "tyres", 1.15),
     ("Bahar Klima Bakımı 2026", date(2026, 5, 4), date(2026, 5, 24), 20, "ac", 1.20),
     ("Kış Lastiği Kampanyası 2026", date(2026, 11, 2), date(2026, 11, 22), 15, "tyres", 1.45),
+]
+
+# ======================================================================= continuation (--as-of)
+AS_OF_EARLIEST = date(2026, 12, 10)        # the default data holds 11 part payments dated up to 9 December
+AS_OF_LATEST = date(2027, 1, 31)          # later days need more of the 2027 calendar (campaigns, Bayram)
+AS_OF_HOUR = 12                            # "now" on the as-of day: visits before it are over, later ones booked
+AS_OF_FUTURE_DAYS = 30                     # appointments booked ahead
+CONTINUATION_SEED = SEED + 100             # own random streams; the default data never draws from them
+PUBLIC_HOLIDAYS = frozenset({date(2027, 1, 1)})
+HOLIDAY_FACTOR = 0.08                      # visits on a public holiday (duty staff only)
+PLANNED_SHARE, PLANNED_DECAY_DAYS = 0.25, 12.0   # visits planned weeks ahead, thinning out with distance
+PLANNED_REQUEST_DAYS = 14                  # ... requested within the last two weeks
+CONFIRMED_SHARE_NEAR, CONFIRMED_SHARE_FAR = 0.80, 0.35   # confirmed (not pending) tomorrow / in 30 days
+NEW_FLEET_MAX_VEHICLES = 8
+CONTINUATION_CAMPAIGNS = [
+    ("Akü Kontrol Kampanyası 2027", date(2027, 1, 4), date(2027, 1, 24), 10, "electrical", 1.10),
 ]
 
 # ======================================================================= reference data
@@ -363,6 +385,17 @@ R = random.Random(SEED)
 FAKE = Faker("tr_TR")
 FAKE.seed_instance(SEED)
 WORKDAY_START, WORKDAY_END = 8.5, 18.5  # hours
+HOLIDAYS: frozenset[date] = frozenset()  # filled by start_continuation() only
+
+
+def start_continuation(as_of: date) -> None:
+    """Move "now" to the as-of day and switch every draw to the continuation's own random streams."""
+    global AS_OF, R, FAKE, HOLIDAYS
+    AS_OF = datetime(as_of.year, as_of.month, as_of.day, AS_OF_HOUR)
+    R = random.Random(CONTINUATION_SEED)
+    FAKE = Faker("tr_TR")
+    FAKE.seed_instance(CONTINUATION_SEED)
+    HOLIDAYS = PUBLIC_HOLIDAYS
 
 
 def poisson(lam: float) -> int:
@@ -383,7 +416,7 @@ def rand_time(start: datetime, end: datetime) -> datetime:
 
 
 def add_work_hours(t: datetime, hours: float) -> datetime:
-    """Advance t by working hours (08:30-18:30, Monday-Saturday)."""
+    """Advance t by working hours (08:30-18:30, Monday-Saturday, not on a holiday)."""
     while True:
         day_end = at(t.date(), WORKDAY_END)
         left = (day_end - t).total_seconds() / 3600
@@ -391,7 +424,7 @@ def add_work_hours(t: datetime, hours: float) -> datetime:
             return t + timedelta(minutes=round(hours * 60))
         hours -= max(left, 0)
         nxt = t.date() + timedelta(days=1)
-        if nxt.weekday() == 6:
+        while nxt.weekday() == 6 or nxt in HOLIDAYS:
             nxt += timedelta(days=1)
         t = at(nxt, WORKDAY_START)
 
@@ -724,7 +757,7 @@ def build_customers_and_vehicles(ctx: Ctx) -> None:
     n_fleet = round(N_CUSTOMERS * FLEET_SHARE)
     fleet_flags = [True] * n_fleet + [False] * (N_CUSTOMERS - n_fleet)
     R.shuffle(fleet_flags)
-    used_emails, used_companies, used_plates = set(), set(), set()
+    ctx.used_emails, ctx.used_companies, ctx.used_plates = set(), set(), set()
     customers = []
     for i, is_fleet in enumerate(fleet_flags):
         b = ctx.branches[weighted_index(branch_cum)]
@@ -737,36 +770,7 @@ def build_customers_and_vehicles(ctx: Ctx) -> None:
             span = (AS_OF - timedelta(days=30) - datetime(2023, 1, 2)).total_seconds()
             g = math.log(1 + YEARLY_GROWTH) * span / (365.25 * 86400)
             created = datetime(2023, 1, 2, 8) + timedelta(seconds=span * math.log(1 + u * (math.exp(g) - 1)) / g)
-        created = created.replace(microsecond=0)
-        city = b["city"] if R.random() > 0.03 else R.choice(list(CITY_PLATE_CODE))
-        if is_fleet:
-            while True:
-                company = f"{FAKE.last_name()} {R.choice(COMPANY_SECTORS)} {R.choice(COMPANY_SUFFIXES)}"
-                if company not in used_companies:
-                    used_companies.add(company)
-                    break
-            slug = ascii_slug(company.split(" A.Ş.")[0].split(" Ltd.")[0].split(" San.")[0].split(" Tic.")[0])
-            local, domain = R.choice(("filo", "muhasebe", "info")), f"{slug.replace('.', '')}.example.com"
-            email, n = f"{local}@{domain}", 2
-            while email in used_emails:
-                email, n = f"{local}{n}@{domain}", n + 1
-            n_tmp = f"{R.randint(0, 9999999):07d}"
-            area = CITY_PHONE_AREA.get(city, "212")
-            if city == "İstanbul":
-                area = R.choice(("212", "216"))
-            phone = f"+90 {area} {n_tmp[:3]} {n_tmp[3:5]} {n_tmp[5:]}"
-            name, tax_no, opt_in = company, invalid_vkn(), R.random() < 0.6
-        else:
-            first, last = FAKE.first_name(), FAKE.last_name()
-            base = f"{ascii_slug(first)}.{ascii_slug(last)}"
-            dom = R.choice(EMAIL_DOMAINS)
-            email, n = f"{base}@{dom}", 2
-            while email in used_emails:
-                email, n = f"{base}{n}@{dom}", n + 1
-            name, phone, tax_no, opt_in = f"{first} {last}", mobile_phone(), None, R.random() < 0.42
-        used_emails.add(email)
-        customers.append(dict(id=i + 1, fleet=is_fleet, name=name, phone=phone, email=email, city=city,
-                              created=created, tax_no=tax_no, opt_in=opt_in, branch=b, vehicles=[]))
+        customers.append(make_customer(ctx, i + 1, b, is_fleet, created.replace(microsecond=0)))
     ctx.customers = customers
 
     # Vehicles: individuals 1-3, fleets share the rest with a long tail (a few large fleets).
@@ -784,39 +788,83 @@ def build_customers_and_vehicles(ctx: Ctx) -> None:
         counts[c["id"]] = 1 + a
     ctx.overdue_customers = {fleets[k]["id"] for k in (order[1], order[3], order[6])}
 
-    ind_cum = cumulative(m[2] for m in VEHICLE_MODELS)
-    fleet_cum = cumulative(m[3] for m in VEHICLE_MODELS)
-    vehicles = []
+    ctx.model_cum = {False: cumulative(m[2] for m in VEHICLE_MODELS), True: cumulative(m[3] for m in VEHICLE_MODELS)}
+    ctx.vehicles = []
     for c in customers:
         for j in range(counts[c["id"]]):
             if j == 0:
                 created = c["created"] + timedelta(minutes=R.randint(2, 30))
             else:
                 created = rand_time(c["created"], AS_OF - timedelta(days=25))
-            while True:
-                m = VEHICLE_MODELS[weighted_index(fleet_cum if c["fleet"] else ind_cum)]
-                newest = min(m[6], created.year + (1 if created.month >= 10 else 0))
-                if m[5] <= newest:
-                    break
-            age = int(R.expovariate(1 / (3.5 if c["fleet"] else 6.0)))
-            year = max(m[5], newest - age)
-            fuels = list(m[4])
-            fuel = R.choices(fuels, [m[4][f] for f in fuels])[0]
-            km_age = max(0, created.year - year)
-            yearly_km = R.uniform(25_000, 50_000) if c["fleet"] else R.uniform(9_000, 20_000)
-            reg_km = int(km_age * yearly_km * R.uniform(0.8, 1.2) + R.uniform(0, 3000))
-            home_code = CITY_PLATE_CODE[c["city"]]
-            code = home_code if R.random() < (0.7 if c["fleet"] else 0.85) else R.choice(OTHER_PLATE_CODES)
-            v = dict(id=len(vehicles) + 1, customer=c, plate=plate(code, used_plates), brand=m[0], model=m[1],
-                     year=year, fuel=fuel, reg_km=reg_km, created=created.replace(microsecond=0),
-                     km_per_day=yearly_km / 365.0)
-            vehicles.append(v)
-            c["vehicles"].append(v)
-    ctx.vehicles = vehicles
+            make_vehicle(ctx, c, created)
+    build_pools(ctx)
 
-    # Per-branch pools for picking the vehicle of an appointment (fleet vehicles visit twice as often).
+    rows = ctx.table("customers", ["id", "type", "full_name_or_company", "phone", "email", "city", "created_at",
+                                   "tax_no", "marketing_opt_in"])
+    rows.extend(customer_row(c) for c in customers)
+    rows = ctx.table("vehicles", ["id", "customer_id", "plate", "brand", "model", "model_year", "fuel",
+                                  "mileage_km_at_registration", "created_at"])
+    rows.extend(vehicle_row(v) for v in ctx.vehicles)
+
+
+def make_customer(ctx: Ctx, customer_id: int, b: dict, is_fleet: bool, created: datetime) -> dict:
+    city = b["city"] if R.random() > 0.03 else R.choice(list(CITY_PLATE_CODE))
+    if is_fleet:
+        while True:
+            company = f"{FAKE.last_name()} {R.choice(COMPANY_SECTORS)} {R.choice(COMPANY_SUFFIXES)}"
+            if company not in ctx.used_companies:
+                ctx.used_companies.add(company)
+                break
+        slug = ascii_slug(company.split(" A.Ş.")[0].split(" Ltd.")[0].split(" San.")[0].split(" Tic.")[0])
+        local, domain = R.choice(("filo", "muhasebe", "info")), f"{slug.replace('.', '')}.example.com"
+        email, n = f"{local}@{domain}", 2
+        while email in ctx.used_emails:
+            email, n = f"{local}{n}@{domain}", n + 1
+        n_tmp = f"{R.randint(0, 9999999):07d}"
+        area = CITY_PHONE_AREA.get(city, "212")
+        if city == "İstanbul":
+            area = R.choice(("212", "216"))
+        phone = f"+90 {area} {n_tmp[:3]} {n_tmp[3:5]} {n_tmp[5:]}"
+        name, tax_no, opt_in = company, invalid_vkn(), R.random() < 0.6
+    else:
+        first, last = FAKE.first_name(), FAKE.last_name()
+        base = f"{ascii_slug(first)}.{ascii_slug(last)}"
+        dom = R.choice(EMAIL_DOMAINS)
+        email, n = f"{base}@{dom}", 2
+        while email in ctx.used_emails:
+            email, n = f"{base}{n}@{dom}", n + 1
+        name, phone, tax_no, opt_in = f"{first} {last}", mobile_phone(), None, R.random() < 0.42
+    ctx.used_emails.add(email)
+    return dict(id=customer_id, fleet=is_fleet, name=name, phone=phone, email=email, city=city,
+                created=created, tax_no=tax_no, opt_in=opt_in, branch=b, vehicles=[])
+
+
+def make_vehicle(ctx: Ctx, c: dict, created: datetime) -> None:
+    while True:
+        m = VEHICLE_MODELS[weighted_index(ctx.model_cum[c["fleet"]])]
+        newest = min(m[6], created.year + (1 if created.month >= 10 else 0))
+        if m[5] <= newest:
+            break
+    age = int(R.expovariate(1 / (3.5 if c["fleet"] else 6.0)))
+    year = max(m[5], newest - age)
+    fuels = list(m[4])
+    fuel = R.choices(fuels, [m[4][f] for f in fuels])[0]
+    km_age = max(0, created.year - year)
+    yearly_km = R.uniform(25_000, 50_000) if c["fleet"] else R.uniform(9_000, 20_000)
+    reg_km = int(km_age * yearly_km * R.uniform(0.8, 1.2) + R.uniform(0, 3000))
+    home_code = CITY_PLATE_CODE[c["city"]]
+    code = home_code if R.random() < (0.7 if c["fleet"] else 0.85) else R.choice(OTHER_PLATE_CODES)
+    v = dict(id=len(ctx.vehicles) + 1, customer=c, plate=plate(code, ctx.used_plates), brand=m[0], model=m[1],
+             year=year, fuel=fuel, reg_km=reg_km, created=created.replace(microsecond=0),
+             km_per_day=yearly_km / 365.0)
+    ctx.vehicles.append(v)
+    c["vehicles"].append(v)
+
+
+def build_pools(ctx: Ctx) -> None:
+    """Per-branch pools for picking the vehicle of an appointment (fleet vehicles visit twice as often)."""
     ctx.pools = {b["idx"]: [] for b in ctx.branches}
-    for v in vehicles:
+    for v in ctx.vehicles:
         entry = (v["created"] + timedelta(days=21), v["id"])
         ctx.pools[v["customer"]["branch"]["idx"]].append(entry)
         if v["customer"]["fleet"]:
@@ -825,16 +873,15 @@ def build_customers_and_vehicles(ctx: Ctx) -> None:
         pool.sort()
     ctx.pool_keys = {k: [e[0] for e in pool] for k, pool in ctx.pools.items()}
 
-    rows = ctx.table("customers", ["id", "type", "full_name_or_company", "phone", "email", "city", "created_at",
-                                   "tax_no", "marketing_opt_in"])
-    for c in customers:
-        rows.append((c["id"], "fleet" if c["fleet"] else "individual", c["name"], c["phone"], c["email"],
-                     c["city"], c["created"], c["tax_no"], c["opt_in"]))
-    rows = ctx.table("vehicles", ["id", "customer_id", "plate", "brand", "model", "model_year", "fuel",
-                                  "mileage_km_at_registration", "created_at"])
-    for v in vehicles:
-        rows.append((v["id"], v["customer"]["id"], v["plate"], v["brand"], v["model"], v["year"], v["fuel"],
-                     v["reg_km"], v["created"]))
+
+def customer_row(c: dict) -> tuple:
+    return (c["id"], "fleet" if c["fleet"] else "individual", c["name"], c["phone"], c["email"],
+            c["city"], c["created"], c["tax_no"], c["opt_in"])
+
+
+def vehicle_row(v: dict) -> tuple:
+    return (v["id"], v["customer"]["id"], v["plate"], v["brand"], v["model"], v["year"], v["fuel"],
+            v["reg_km"], v["created"])
 
 
 def pick_vehicle(ctx: Ctx, branch: dict, d: date) -> dict | None:
@@ -856,6 +903,8 @@ def daily_factor(branch: dict, d: date) -> float:
     f = branch["weight"] * MONTH_VOLUME[d.month - 1] * (1 + YEARLY_GROWTH) ** ((d - PERIOD_START).days / 365.25)
     if d.weekday() == 5:
         f *= SATURDAY_FACTOR
+    if d in HOLIDAYS:
+        f *= HOLIDAY_FACTOR
     if branch["opened_on"] >= PERIOD_START:
         months_open = (d - branch["opened_on"]).days / 30.4
         f *= min(1.0, 0.4 + 0.1 * months_open)
@@ -876,8 +925,8 @@ def build_operations(ctx: Ctx) -> None:
     ctx.done_work_orders = []
     days = [PERIOD_START + timedelta(days=k) for k in range((PERIOD_END - PERIOD_START).days + 1 + FUTURE_DAYS)]
     total = sum(daily_factor(b, d) for b in ctx.branches for d in days if d <= PERIOD_END)
-    scale = N_APPOINTMENTS / total
-    scale_wo = N_WORK_ORDERS_WITHOUT_APPOINTMENT / total
+    ctx.scale = scale = N_APPOINTMENTS / total
+    ctx.scale_wo = scale_wo = N_WORK_ORDERS_WITHOUT_APPOINTMENT / total
     addon_svcs = [ctx.service_by_code[c] for c in ADD_ON_SERVICES]
     ctx.addon = (addon_svcs, cumulative(ADD_ON_SERVICES.values()))
 
@@ -889,16 +938,32 @@ def build_operations(ctx: Ctx) -> None:
             for _ in range(poisson(f * scale)):
                 make_appointment(ctx, b, d, appts, wos)
             if d <= PERIOD_END:
-                for _ in range(poisson(f * scale_wo)):
-                    v = pick_vehicle(ctx, b, d)
-                    if v is not None:
-                        opened = at(d, R.uniform(8.5, 17.5 if d.weekday() < 5 else 13.5))
-                        if opened <= AS_OF:
-                            make_work_order(ctx, b, v, None, opened, wos, primary=None)
+                make_walk_in_work_orders(ctx, b, d, f * scale_wo, wos)
 
 
-def make_appointment(ctx: Ctx, b: dict, d: date, appts: list, wos: list) -> None:
-    v = pick_vehicle(ctx, b, d)
+def make_walk_in_work_orders(ctx: Ctx, b: dict, d: date, mean: float, wos: list) -> None:
+    """Work orders without an appointment (tow-ins and rework)."""
+    for _ in range(poisson(mean)):
+        v = pick_vehicle(ctx, b, d)
+        if v is not None:
+            opened = at(d, R.uniform(8.5, 17.5 if d.weekday() < 5 else 13.5))
+            if opened <= AS_OF:
+                make_work_order(ctx, b, v, None, opened, wos, primary=None)
+
+
+def visit_outcome(lead_days: float) -> str:
+    """What became of a booked visit whose time has passed."""
+    r = R.random()
+    no_show = 0.08 + min(0.10, lead_days * 0.006)
+    return "cancelled" if r < 0.17 else ("no_show" if r < 0.17 + no_show else "completed")
+
+
+def make_appointment(ctx: Ctx, b: dict, d: date, appts: list, wos: list, *, confirmed_share: float = 0.65,
+                     booked_until: datetime | None = None, planned: bool = False) -> None:
+    """One appointment at branch b on day d. The keywords are for the continuation: confirmed_share of the
+    future appointments is confirmed; bookings requested up to booked_until exist already and are dropped;
+    a planned visit was requested within the last PLANNED_REQUEST_DAYS, however far away d is."""
+    v = pick_vehicle(ctx, b, min(d, AS_OF.date()) if planned else d)
     if v is None:
         return
     c = v["customer"]
@@ -912,7 +977,12 @@ def make_appointment(ctx: Ctx, b: dict, d: date, appts: list, wos: list) -> None
     else:
         web = 0.30 + 0.05 * years
         channel = R.choices(("web", "phone", "walk_in"), (web, 0.92 - web - 0.10, 0.10))[0]
-    if channel == "walk_in":
+    if planned:
+        channel = "phone" if channel == "walk_in" else channel
+        asked_on = AS_OF.date() - timedelta(days=R.randint(0, PLANNED_REQUEST_DAYS - 1))
+        requested = min(at(asked_on, R.uniform(8.0, 22.0)), AS_OF)
+        lead = float((scheduled - requested).days)
+    elif channel == "walk_in":
         scheduled = at(d, R.uniform(8.5, last_slot))
         requested = scheduled
         lead = 0.0
@@ -925,16 +995,14 @@ def make_appointment(ctx: Ctx, b: dict, d: date, appts: list, wos: list) -> None
         requested = at(requested.date(), R.uniform(8.0, 22.0)) if lead >= 1 else requested - timedelta(hours=R.uniform(1, 6))
         if requested > scheduled:
             requested = scheduled - timedelta(hours=1)
-    if requested > AS_OF:
+    if requested > AS_OF or (booked_until is not None and requested <= booked_until):
         return
     if scheduled > AS_OF:
-        status = "confirmed" if R.random() < 0.65 else "pending"
+        status = "confirmed" if R.random() < confirmed_share else "pending"
     elif channel == "walk_in":
         status = "completed"
     else:
-        r = R.random()
-        no_show = 0.08 + min(0.10, lead * 0.006)
-        status = "cancelled" if r < 0.17 else ("no_show" if r < 0.17 + no_show else "completed")
+        status = visit_outcome(lead)
     note = None
     if R.random() < 0.25:
         note = R.choice(FLEET_NOTES) if c["fleet"] and R.random() < 0.4 else R.choice(APPOINTMENT_NOTES[primary["category"]])
@@ -942,36 +1010,43 @@ def make_appointment(ctx: Ctx, b: dict, d: date, appts: list, wos: list) -> None
     appts.append((appt_id, c["id"], v["id"], b["id"], requested, scheduled, channel, status, note))
     ctx.appt_meta.append((c["id"], channel, requested))
     if status == "completed":
-        opened = scheduled + timedelta(minutes=R.randint(-15, 40))
-        opened = max(opened, requested)
-        if opened > AS_OF:
-            opened = scheduled
-        make_work_order(ctx, b, v, appt_id, opened, wos, primary=primary)
+        make_work_order(ctx, b, v, appt_id, arrival(scheduled, requested), wos, primary=primary)
+
+
+def arrival(scheduled: datetime, requested: datetime) -> datetime:
+    """When the work order of a kept appointment is opened."""
+    opened = scheduled + timedelta(minutes=R.randint(-15, 40))
+    opened = max(opened, requested)
+    return scheduled if opened > AS_OF else opened
 
 
 def make_work_order(ctx: Ctx, b: dict, v: dict, appt_id: int | None, opened: datetime, wos: list,
-                    primary: dict | None) -> None:
+                    primary: dict | None, booked: list[dict] | None = None) -> None:
+    """booked: the services already stored for the appointment (continuation); no others are drawn then."""
     d = opened.date()
     staff = active_staff(ctx, b, d)
     advisors = staff["service_advisor"] or staff["manager"]
     advisor = R.choice(advisors)
     svcs, cum, boost = service_mix(ctx, b["city"], d)
-    if primary is None:
-        primary = svcs[weighted_index(cum)]
-    chosen = [primary]
-    addon_svcs, addon_cum = ctx.addon
-    for p in ADD_ON_PROBABILITIES:
-        if R.random() >= p:
-            break
-        extra = addon_svcs[weighted_index(addon_cum)]
-        if extra not in chosen and extra in svcs:
-            chosen.append(extra)
+    if booked:
+        primary, chosen = booked[0], booked
+    else:
+        if primary is None:
+            primary = svcs[weighted_index(cum)]
+        chosen = [primary]
+        addon_svcs, addon_cum = ctx.addon
+        for p in ADD_ON_PROBABILITIES:
+            if R.random() >= p:
+                break
+            extra = addon_svcs[weighted_index(addon_cum)]
+            if extra not in chosen and extra in svcs:
+                chosen.append(extra)
     c = v["customer"]
     odometer = int(v["reg_km"] + v["km_per_day"] * max(0, (opened - v["created"]).days))
     wo_id = len(wos) + 1
 
     if R.random() < 0.012:  # cancelled at the counter: no lines, no invoice
-        closed = opened + timedelta(minutes=R.randint(20, 90))
+        closed = min(opened + timedelta(minutes=R.randint(20, 90)), AS_OF)
         wos.append((wo_id, appt_id, b["id"], v["id"], advisor["id"], opened, closed, odometer, "cancelled"))
         return
 
@@ -1057,9 +1132,12 @@ def build_appointment_services(ctx: Ctx) -> None:
       branch city on its scheduled date, like a customer booking for that day;
     - list_price_try = the service_prices row valid on the scheduled date (same rule as a web booking).
     """
-    rng = random.Random(APPT_SERVICES_SEED)
-    rows = ctx.table("appointment_services", ["appointment_id", "service_id", "list_price_try"])
-    appts = ctx.tables["appointments"][1]
+    ctx.table("appointment_services", ["appointment_id", "service_id", "list_price_try"])
+    add_appointment_services(ctx, ctx.tables["appointments"][1], random.Random(APPT_SERVICES_SEED))
+
+
+def add_appointment_services(ctx: Ctx, appts: list[tuple], rng: random.Random) -> None:
+    rows = ctx.tables["appointment_services"][1]
     wo_appt = {w[0]: w[1] for w in ctx.tables["work_orders"][1] if w[1] is not None}
     labor: dict[int, list[int]] = defaultdict(list)
     for it in ctx.tables["work_order_items"][1]:
@@ -1098,9 +1176,22 @@ def build_appointment_services(ctx: Ctx) -> None:
 
 # ======================================================================= invoices & payments
 def build_billing(ctx: Ctx) -> None:
-    invoices = ctx.table("invoices", ["id", "work_order_id", "customer_id", "branch_id", "issued_at", "due_on",
-                                      "subtotal_try", "vat_try", "total_try", "status"])
-    payments = ctx.table("payments", ["id", "invoice_id", "paid_at", "amount_try", "method"])
+    ctx.table("invoices", ["id", "work_order_id", "customer_id", "branch_id", "issued_at", "due_on",
+                           "subtotal_try", "vat_try", "total_try", "status"])
+    ctx.table("payments", ["id", "invoice_id", "paid_at", "amount_try", "method"])
+    bill_done_work_orders(ctx)
+
+
+def invoice_status(paid: int, total: int, due: date) -> str:
+    if paid >= total:
+        return "paid"
+    if due < AS_OF.date():
+        return "overdue"
+    return "partially_paid" if paid > 0 else "unpaid"
+
+
+def bill_done_work_orders(ctx: Ctx) -> None:
+    invoices, payments = ctx.tables["invoices"][1], ctx.tables["payments"][1]
     today = AS_OF.date()
 
     def add_invoice(wo_id, b, c, issued, subtotal, status_override=None) -> int:
@@ -1117,9 +1208,10 @@ def build_billing(ctx: Ctx) -> None:
             if c["id"] in ctx.overdue_customers and issued.date() >= OVERDUE_FROM:
                 if R.random() < 0.25:
                     part = total // 2
-                    payments.append((len(payments) + 1, inv_id, rand_time(issued + timedelta(days=5), issued + timedelta(days=25)),
-                                     money(part), "bank_transfer"))
-                    paid = part
+                    pay_at = rand_time(issued + timedelta(days=5), issued + timedelta(days=25))
+                    if pay_at <= AS_OF or today == PERIOD_END:  # the default data keeps its 11 later part payments
+                        payments.append((len(payments) + 1, inv_id, pay_at, money(part), "bank_transfer"))
+                        paid = part
             else:
                 pay_at = issued + timedelta(days=R.randint(5, 40), hours=R.randint(0, 6))
                 if pay_at.date() >= due and due < today:
@@ -1145,19 +1237,11 @@ def build_billing(ctx: Ctx) -> None:
             else:
                 method = "card" if method == "installment" else method
                 due = issued.date()
-                payments.append((len(payments) + 1, inv_id, issued + timedelta(minutes=R.randint(1, 20)),
+                payments.append((len(payments) + 1, inv_id, min(issued + timedelta(minutes=R.randint(1, 20)), AS_OF),
                                  money(total), method))
                 paid = total
-        if paid >= total:
-            status = "paid"
-        elif due < today:
-            status = "overdue"
-        elif paid > 0:
-            status = "partially_paid"
-        else:
-            status = "unpaid"
         invoices.append((inv_id, wo_id, c["id"], b["id"], issued, due, money(subtotal), money(vat),
-                         money(total), status))
+                         money(total), invoice_status(paid, total, due)))
         return inv_id
 
     for wo_id, b, c, closed, subtotal, _, _ in ctx.done_work_orders:
@@ -1166,23 +1250,29 @@ def build_billing(ctx: Ctx) -> None:
             issued = closed
         if R.random() < 0.002 and issued + timedelta(days=3) < AS_OF:   # wrong invoice, voided and re-issued
             add_invoice(wo_id, b, c, issued, subtotal, "void")
-            issued = issued + timedelta(days=R.randint(1, 3), hours=R.randint(0, 3))
+            issued = min(issued + timedelta(days=R.randint(1, 3), hours=R.randint(0, 3)), AS_OF)
         add_invoice(wo_id, b, c, issued, subtotal)
 
 
 # ======================================================================= reviews
 def build_reviews(ctx: Ctx) -> None:
-    rows = ctx.table("reviews", ["id", "work_order_id", "customer_id", "branch_id", "created_at", "rating",
-                                 "comment_tr"])
-    rate = TARGET_REVIEWS / len(ctx.done_work_orders)
-    branch_bias = {b["idx"]: R.uniform(-0.12, 0.12) for b in ctx.branches}
-    for wo_id, b, c, closed, _, duration, slow in ctx.done_work_orders:
-        if R.random() >= rate:
+    ctx.table("reviews", ["id", "work_order_id", "customer_id", "branch_id", "created_at", "rating",
+                          "comment_tr"])
+    ctx.review_rate = TARGET_REVIEWS / len(ctx.done_work_orders)
+    ctx.branch_bias = {b["idx"]: R.uniform(-0.12, 0.12) for b in ctx.branches}
+    add_reviews(ctx, ctx.done_work_orders)
+
+
+def add_reviews(ctx: Ctx, done: list[tuple], written_until: datetime | None = None) -> None:
+    """Reviews up to "now"; the continuation skips those up to written_until (the default data has them)."""
+    rows = ctx.tables["reviews"][1]
+    for wo_id, b, c, closed, _, duration, slow in done:
+        if R.random() >= ctx.review_rate:
             continue
         created = closed + timedelta(hours=R.uniform(2, 24 * 7))
-        if created > AS_OF:
+        if created > AS_OF or (written_until is not None and created <= written_until):
             continue
-        mu = 4.35 + branch_bias[b["idx"]]
+        mu = 4.35 + ctx.branch_bias[b["idx"]]
         if b["code"] == CANKAYA:
             mu = 4.25 - CANKAYA_RATING_DROP * progress(closed.date(), CANKAYA_DECLINE_FROM)
         if duration > 8:
@@ -1310,10 +1400,10 @@ def build_inventory(ctx: Ctx) -> None:
         p = part_by_id[pid]
         return int(round(p["cost_c"] * price_index(t.year) / price_index(2026) / 100)) * 100
 
-    def new_po(bidx, supplier, ordered, received, status, queue=True):
+    def new_po(bidx, supplier, ordered, received, status, queue=True, planned=None):
         po_id = len(po_meta) + 1
         po_meta[po_id] = dict(lines={}, branch=bidx, supplier=supplier, ordered=ordered, received=received,
-                              status=status)
+                              status=status, planned=planned)     # planned: delivery day of an open order
         if status == "received" and queue:
             heapq.heappush(receipts, (received, po_id))
         return po_id
@@ -1334,10 +1424,12 @@ def build_inventory(ctx: Ctx) -> None:
         bkey = (bidx, supplier["id"], day)
         po_id = batches.get(bkey)
         if po_id is None:
-            ordered = at(day, 17.5)
+            ordered = min(at(day, 17.5), AS_OF)
             received = at(day + timedelta(days=max(1, supplier["lead"] + R.choice((-1, 0, 0, 1)))), R.uniform(9, 15))
+            if received.date() in HOLIDAYS:
+                received += timedelta(days=1)
             po_id = new_po(bidx, supplier, ordered, received if received <= AS_OF else None,
-                           "received" if received <= AS_OF else "ordered")
+                           "received" if received <= AS_OF else "ordered", planned=received)
             batches[bkey] = po_id
         lines = po_meta[po_id]["lines"]
         lines[pid] = lines.get(pid, 0) + qty
@@ -1351,31 +1443,60 @@ def build_inventory(ctx: Ctx) -> None:
                 move(meta["branch"], pid, received, qty, "purchase", po_id=po_id)
                 on_order[(meta["branch"], pid)] -= qty
 
-    ctx.part_uses.sort()
-    for moved, bidx, pid, qty, item_id in ctx.part_uses:
-        receive_until(moved)
-        key = (bidx, pid)
-        if on_hand[key] < qty:
-            need = qty - on_hand[key]
-            src = max((b for b in ctx.branches if b["idx"] != bidx and at(b["opened_on"], 7) <= moved),
-                      key=lambda b: (on_hand[(b["idx"], pid)], -b["idx"]))
-            t = moved - timedelta(minutes=30)
-            if on_hand[(src["idx"], pid)] >= need + part_by_id[pid]["reorder_point"]:
-                move(src["idx"], pid, t, -need, "transfer")
-                move(bidx, pid, t, need, "transfer")
-                if on_hand[(src["idx"], pid)] + on_order[(src["idx"], pid)] <= trigger[(src["idx"], pid)]:
-                    order(src["idx"], pid, t)
-            else:   # express delivery from the primary supplier the same morning
-                po_id = new_po(bidx, part_by_id[pid]["supplier"], moved - timedelta(hours=3),
-                               moved - timedelta(minutes=20), "received", queue=False)
-                po_meta[po_id]["lines"][pid] = need
-                move(bidx, pid, moved - timedelta(minutes=20), need, "purchase", po_id=po_id)
-        move(bidx, pid, moved, -qty, "use", item_id=item_id)
-        if on_hand[key] > 2 and R.random() < 0.004:     # stock count finds a missing unit
-            move(bidx, pid, moved + timedelta(hours=R.randint(1, 5)), -1, "adjustment")
-        if on_hand[key] + on_order[key] <= trigger[key]:
-            order(bidx, pid, moved)
-    receive_until(AS_OF)
+    def simulate(part_uses):
+        part_uses.sort()
+        for moved, bidx, pid, qty, item_id in part_uses:
+            receive_until(moved)
+            key = (bidx, pid)
+            if on_hand[key] < qty:
+                need = qty - on_hand[key]
+                src = max((b for b in ctx.branches if b["idx"] != bidx and at(b["opened_on"], 7) <= moved),
+                          key=lambda b: (on_hand[(b["idx"], pid)], -b["idx"]))
+                t = moved - timedelta(minutes=30)
+                if on_hand[(src["idx"], pid)] >= need + part_by_id[pid]["reorder_point"]:
+                    move(src["idx"], pid, t, -need, "transfer")
+                    move(bidx, pid, t, need, "transfer")
+                    if on_hand[(src["idx"], pid)] + on_order[(src["idx"], pid)] <= trigger[(src["idx"], pid)]:
+                        order(src["idx"], pid, t)
+                else:   # express delivery from the primary supplier the same morning
+                    po_id = new_po(bidx, part_by_id[pid]["supplier"], moved - timedelta(hours=3),
+                                   moved - timedelta(minutes=20), "received", queue=False)
+                    po_meta[po_id]["lines"][pid] = need
+                    move(bidx, pid, moved - timedelta(minutes=20), need, "purchase", po_id=po_id)
+            move(bidx, pid, moved, -qty, "use", item_id=item_id)
+            if on_hand[key] > 2 and R.random() < 0.004:     # stock count finds a missing unit
+                move(bidx, pid, min(moved + timedelta(hours=R.randint(1, 5)), AS_OF), -1, "adjustment")
+            if on_hand[key] + on_order[key] <= trigger[key]:
+                order(bidx, pid, moved)
+        receive_until(AS_OF)
+
+    def write_snapshot():
+        """Purchase orders with their lines, and the stock levels, as they are now."""
+        for rows in (pos, po_lines, levels):
+            rows.clear()
+        for po_id, meta in po_meta.items():
+            total = 0
+            for pid, qty in sorted(meta["lines"].items()):
+                uc = unit_cost(pid, meta["ordered"])
+                po_lines.append((po_id, pid, qty, money(uc)))
+                total += qty * uc
+            pos.append((po_id, meta["supplier"]["id"], meta["branch"] + 1, meta["ordered"], meta["received"],
+                        meta["status"], money(total)))
+        for (bidx, pid), qty in sorted(on_hand.items()):
+            assert qty >= 0, (bidx, pid, qty)
+            levels.append((bidx + 1, pid, qty, updated[(bidx, pid)]))
+        ctx.below_reorder = sum(1 for (bidx, pid), q in on_hand.items() if q < part_by_id[pid]["reorder_point"])
+
+    def continue_inventory(part_uses):
+        """Go on from the stock and the open purchase orders of the default data up to the new "now"."""
+        for po_id, meta in po_meta.items():
+            if meta["status"] == "ordered" and meta["planned"] <= AS_OF:
+                meta["status"], meta["received"] = "received", meta["planned"]
+                heapq.heappush(receipts, (meta["received"], po_id))
+        simulate(part_uses)
+        write_snapshot()
+
+    simulate(ctx.part_uses)
 
     for key in sorted(blocked):          # stock count before the report confirms the shortfall
         rp = part_by_id[key[1]]["reorder_point"]
@@ -1383,19 +1504,203 @@ def build_inventory(ctx: Ctx) -> None:
             target = max(0, rp - R.randint(1, 3))
             move(key[0], key[1], at(date(2026, 11, R.randint(10, 14)), 18), target - on_hand[key], "adjustment")
 
-    for po_id, meta in po_meta.items():
-        total = 0
-        for pid, qty in sorted(meta["lines"].items()):
-            uc = unit_cost(pid, meta["ordered"])
-            po_lines.append((po_id, pid, qty, money(uc)))
-            total += qty * uc
-        pos.append((po_id, meta["supplier"]["id"], meta["branch"] + 1, meta["ordered"], meta["received"],
-                    meta["status"], money(total)))
-    for (bidx, pid), qty in sorted(on_hand.items()):
-        assert qty >= 0, (bidx, pid, qty)
-        levels.append((bidx + 1, pid, qty, updated[(bidx, pid)]))
-    ctx.below_reorder = sum(1 for (bidx, pid), q in on_hand.items() if q < part_by_id[pid]["reorder_point"])
+    write_snapshot()
     ctx.blocked = blocked
+    ctx.continue_inventory = continue_inventory
+
+
+# ======================================================================= continuation (--as-of)
+def continue_data(ctx: Ctx, as_of: date) -> None:
+    """Go on from the finished default data to noon of the as-of day.
+
+    Rows of the default data keep their ids and values, except where time passing changes them:
+    - appointments booked for after 15 November get their outcome (status);
+    - open work orders are closed and invoiced; open invoices are paid or fall overdue (status);
+    - purchase orders on their way are received; stock_levels is a snapshot and is written again;
+    - 2026 list prices get their last day once 2027 is in sight; from 2027 on parts carry 2027 prices.
+    Everything else is appended with the next free ids. New customers and vehicles start right after the
+    last ones of the default data (17 and 22 October), which closes its four-week gap without new ones."""
+    data_end = AS_OF
+    start_continuation(as_of)
+    ctx.part_uses, ctx.appt_meta = [], []
+    default_done, ctx.done_work_orders = ctx.done_work_orders, []
+    n_default_appts = len(ctx.tables["appointments"][1])
+
+    continue_prices_and_campaigns(ctx)
+    continue_customers(ctx, data_end)
+    continue_operations(ctx, data_end)
+    settle_open_invoices(ctx, data_end)
+    bill_done_work_orders(ctx)
+    reviewed = {r[1] for r in ctx.tables["reviews"][1]}
+    last_week = [w for w in default_done if w[3] > data_end - timedelta(days=7) and w[0] not in reviewed]
+    add_reviews(ctx, last_week, written_until=data_end)
+    add_reviews(ctx, ctx.done_work_orders)
+    continue_app_users(ctx)
+    ctx.continue_inventory(ctx.part_uses)
+    add_appointment_services(ctx, ctx.tables["appointments"][1][n_default_appts:],
+                             random.Random(CONTINUATION_SEED + 4))
+
+
+def continue_prices_and_campaigns(ctx: Ctx) -> None:
+    horizon = AS_OF.date() + timedelta(days=AS_OF_FUTURE_DAYS)
+    campaigns = ctx.tables["campaigns"][1]
+    for name, start, end, pct, cat, factor in CONTINUATION_CAMPAIGNS:
+        if start <= horizon:
+            ctx.campaigns.append(dict(id=len(campaigns) + 1, start=start, end=end, pct=pct, category=cat, factor=factor))
+            campaigns.append((len(campaigns) + 1, name, start, end, f"{pct:.2f}", cat))
+    year = 2027
+    if horizon < date(year, 1, 1):
+        return
+    prices = ctx.tables["service_prices"][1]
+    for i, (service_id, valid_from, valid_to, price) in enumerate(prices):
+        if valid_to is None:
+            prices[i] = (service_id, valid_from, date(year - 1, 12, 31), price)
+    for s in ctx.services:
+        if s["until"] is None:
+            raised = s["price"][year - 1] / 100 * PRICE_RISE[year] * R.uniform(0.96, 1.04)
+            s["price"][year] = int(round(raised / 10)) * 1000
+            prices.append((s["id"], date(year, 1, 1), None, money(s["price"][year])))
+    if AS_OF.year >= year:      # "current" cost and selling price of the parts
+        def raised_c(c: int) -> int:
+            return int(round(c * PRICE_RISE[year] / 100)) * 100
+        ctx.tables["parts"][1][:] = [(p["id"], p["sku"], p["name"], p["category"], p["brand"],
+                                      money(raised_c(p["cost_c"])), money(raised_c(p["price_c"])),
+                                      p["reorder_point"]) for p in ctx.parts]
+
+
+def continue_customers(ctx: Ctx, data_end: datetime) -> None:
+    """New customers and vehicles at the pace of the last three months that have any, growing on."""
+    window = 91
+    last_customer, last_vehicle = data_end - timedelta(days=30), data_end - timedelta(days=25)
+    first_vehicles = {c["vehicles"][0]["id"] for c in ctx.customers}
+    customers_a_day = sum(last_customer - timedelta(days=window) < c["created"] <= last_customer
+                          for c in ctx.customers) / window
+    vehicles_a_day = sum(last_vehicle - timedelta(days=window) < v["created"] <= last_vehicle
+                         and v["id"] not in first_vehicles for v in ctx.vehicles) / window
+    n_customers, n_vehicles = len(ctx.customers), len(ctx.vehicles)
+    branch_cum = cumulative(b["weight"] for b in ctx.branches)
+    d = last_customer.date() + timedelta(days=1)
+    while d <= AS_OF.date():
+        growth = (1 + YEARLY_GROWTH) ** ((d - last_customer.date()).days / 365.25)
+        if d in HOLIDAYS:
+            growth *= HOLIDAY_FACTOR
+        latest = 22.0 if d < AS_OF.date() else AS_OF_HOUR - 1.0
+        for created in sorted(at(d, R.uniform(8.0, latest)) for _ in range(poisson(customers_a_day * growth))):
+            is_fleet = R.random() < FLEET_SHARE
+            c = make_customer(ctx, len(ctx.customers) + 1, ctx.branches[weighted_index(branch_cum)], is_fleet, created)
+            ctx.customers.append(c)
+            if is_fleet:
+                n = min(NEW_FLEET_MAX_VEHICLES, int(R.paretovariate(1.15)))
+            else:
+                n = R.choices((1, 2, 3), (85, 13, 2))[0]
+            for _ in range(n):
+                make_vehicle(ctx, c, created + timedelta(minutes=R.randint(2, 30)))
+        if d > last_vehicle.date():     # existing customers, mostly fleets, add vehicles
+            for _ in range(poisson(vehicles_a_day * growth)):
+                make_vehicle(ctx, ctx.vehicles[R.randrange(n_vehicles)]["customer"], at(d, R.uniform(8.0, latest)))
+        d += timedelta(days=1)
+    build_pools(ctx)
+    ctx.tables["customers"][1].extend(customer_row(c) for c in ctx.customers[n_customers:])
+    ctx.tables["vehicles"][1].extend(vehicle_row(v) for v in ctx.vehicles[n_vehicles:])
+
+
+def continue_operations(ctx: Ctx, data_end: datetime) -> None:
+    appts, wos = ctx.tables["appointments"][1], ctx.tables["work_orders"][1]
+    booked = defaultdict(list)      # day -> appointments of the default data still to come then
+    for a in appts:
+        if a[5] > data_end:
+            booked[a[5].date()].append(a)
+    services = defaultdict(list)
+    for appt_id, service_id, _ in ctx.tables["appointment_services"][1]:
+        services[appt_id].append(ctx.services[service_id - 1])
+
+    close_open_work_orders(ctx, data_end)
+    today, last_booked_day = AS_OF.date(), max(booked)
+    d = data_end.date() + timedelta(days=1)
+    while d <= today + timedelta(days=AS_OF_FUTURE_DAYS):
+        ahead = (d - today).days
+        for a in booked[d]:         # all of them lie before AS_OF_EARLIEST
+            appt_id, _, vehicle_id, branch_id, requested, scheduled, channel, _, note = a
+            status = visit_outcome((scheduled - requested).total_seconds() / 86400)
+            appts[appt_id - 1] = a[:7] + (status, note)
+            if status == "completed":
+                make_work_order(ctx, ctx.branches[branch_id - 1], ctx.vehicles[vehicle_id - 1], appt_id,
+                                arrival(scheduled, requested), wos, primary=None, booked=services[appt_id])
+        near = max(0, ahead) / AS_OF_FUTURE_DAYS
+        confirmed_share = CONFIRMED_SHARE_NEAR + (CONFIRMED_SHARE_FAR - CONFIRMED_SHARE_NEAR) * near
+        for b in ctx.branches:
+            f = daily_factor(b, d)
+            if f == 0:
+                continue
+            for _ in range(poisson(f * ctx.scale)):
+                make_appointment(ctx, b, d, appts, wos, confirmed_share=confirmed_share,
+                                 booked_until=data_end if d <= last_booked_day else None)
+            if ahead <= 0:
+                make_walk_in_work_orders(ctx, b, d, f * ctx.scale_wo, wos)
+            else:
+                for _ in range(poisson(f * ctx.scale * PLANNED_SHARE * math.exp(-ahead / PLANNED_DECAY_DAYS))):
+                    make_appointment(ctx, b, d, appts, wos, confirmed_share=confirmed_share, planned=True)
+        d += timedelta(days=1)
+
+
+def close_open_work_orders(ctx: Ctx, data_end: datetime) -> None:
+    """The jobs that were in the workshop at the end of the default data are finished in the next days."""
+    wos = ctx.tables["work_orders"][1]
+    open_ids = {w[0] for w in wos if w[6] is None}
+    subtotal = defaultdict(int)
+    for it in ctx.items:
+        if it[1] in open_ids:
+            subtotal[it[1]] += int(it[6]) * cents(float(it[8])) * (100 - int(float(it[9]))) // 100
+    for wo_id in sorted(open_ids):
+        w = wos[wo_id - 1]
+        b, v = ctx.branches[w[2] - 1], ctx.vehicles[w[3] - 1]
+        slow = 1 + CANKAYA_DURATION_EXTRA if b["code"] == CANKAYA else 1.0
+        duration = R.uniform(1, 9)
+        closed = add_work_hours(at(data_end.date() + timedelta(days=1), WORKDAY_START), duration * slow)
+        wos[wo_id - 1] = w[:6] + (closed, w[7], "done")
+        ctx.done_work_orders.append((wo_id, b, v["customer"], closed, subtotal[wo_id], 8 + duration, slow))
+
+
+def settle_open_invoices(ctx: Ctx, data_end: datetime) -> None:
+    """Payments after the end of the default data for its open invoices, and their status today."""
+    invoices, payments = ctx.tables["invoices"][1], ctx.tables["payments"][1]
+    open_invoices = {inv[0]: inv for inv in invoices if inv[9] in ("unpaid", "partially_paid")}
+    paid, received = defaultdict(int), defaultdict(list)
+    for _, inv_id, paid_at, amount, method in payments:
+        if inv_id in open_invoices:
+            paid[inv_id] += cents(float(amount))
+            received[inv_id].append(paid_at)
+    for inv_id, inv in open_invoices.items():
+        customer, issued, due, total = ctx.customers[inv[2] - 1], inv[4], inv[5], cents(float(inv[8]))
+        later = []
+        if not customer["fleet"]:                       # monthly card instalments: a third each
+            share = total // 3
+            for k in range(len(received[inv_id]), 3):
+                later.append((issued + timedelta(days=30 * k, minutes=R.randint(1, 20)),
+                              share if k < 2 else total - 2 * share, "installment"))
+        elif not (customer["id"] in ctx.overdue_customers and issued.date() >= OVERDUE_FROM):
+            earliest = max(issued + timedelta(days=3), at(data_end.date() + timedelta(days=1), 9))
+            later.append((rand_time(earliest, max(at(due, 17), earliest + timedelta(hours=8))),
+                          total - paid[inv_id], "bank_transfer"))
+        for paid_at, amount, method in later:
+            if paid_at <= AS_OF:
+                payments.append((len(payments) + 1, inv_id, paid_at, money(amount), method))
+                paid[inv_id] += amount
+        invoices[inv_id - 1] = inv[:9] + (invoice_status(paid[inv_id], total, due),)
+
+
+def continue_app_users(ctx: Ctx) -> None:
+    """Customers who booked online for the first time get their web login (without a password)."""
+    rows = ctx.tables["app_users"][1]
+    has_login = {r[1] for r in rows}
+    first_online: dict[int, datetime] = {}
+    for cust_id, channel, requested in ctx.appt_meta:
+        if channel in ("web", "fleet_portal") and cust_id not in has_login:
+            first_online[cust_id] = min(requested, first_online.get(cust_id, requested))
+    for cust_id, first in sorted(first_online.items(), key=lambda kv: (kv[1], kv[0])):
+        c = ctx.customers[cust_id - 1]
+        created = min(first, max(c["created"], first - timedelta(minutes=R.randint(3, 600))))
+        rows.append((len(rows) + 1, cust_id, None, c["email"], None, "customer", created))
 
 
 # ======================================================================= output
@@ -1421,14 +1726,18 @@ LOAD_ORDER = ["branches", "employees", "customers", "app_users", "vehicles", "se
               "stock_levels", "stock_movements", "reviews", "appointment_services"]
 
 
-def write_output(ctx: Ctx) -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for old in OUT_DIR.glob("*.copy.gz"):
+def write_output(ctx: Ctx, out_dir: Path, as_of: date | None) -> None:
+    """The COPY files and manifest.tsv; with --as-of also a file `as_of` holding the day (for load.sh)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.copy.gz"):
         old.unlink()
+    (out_dir / "as_of").unlink(missing_ok=True)
+    if as_of:
+        (out_dir / "as_of").write_text(f"{as_of}\n")
     manifest = []
     for name in LOAD_ORDER:
         columns, rows = ctx.tables[name]
-        path = OUT_DIR / f"{name}.copy.gz"
+        path = out_dir / f"{name}.copy.gz"
         with gzip.GzipFile(path, "wb", compresslevel=6, mtime=0) as raw:
             buf = []
             for row in rows:
@@ -1439,7 +1748,7 @@ def write_output(ctx: Ctx) -> None:
             if buf:
                 raw.write(("\n".join(buf) + "\n").encode())
         manifest.append(f"{name}\t{','.join(columns)}\t{path.name}\t{len(rows)}")
-    (OUT_DIR / "manifest.tsv").write_text("\n".join(manifest) + "\n")
+    (out_dir / "manifest.tsv").write_text("\n".join(manifest) + "\n")
 
 
 def demo_password() -> str:
@@ -1454,7 +1763,20 @@ def demo_password() -> str:
     return pw
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate the synthetic AutoCare Türkiye data.")
+    parser.add_argument("--as-of", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help=f"continue the data to noon of this day ({AS_OF_EARLIEST} to {AS_OF_LATEST}); "
+                             f"without it the data ends on {PERIOD_END}")
+    parser.add_argument("--out", type=Path, default=OUT_DIR, metavar="DIR", help="output directory (default: seed/out)")
+    args = parser.parse_args()
+    if args.as_of and not AS_OF_EARLIEST <= args.as_of <= AS_OF_LATEST:
+        parser.error(f"--as-of must be from {AS_OF_EARLIEST} to {AS_OF_LATEST}")
+    return args
+
+
 def main() -> None:
+    args = parse_args()
     started = time.monotonic()
     password = demo_password()
     ctx = Ctx()
@@ -1469,14 +1791,18 @@ def main() -> None:
     build_app_users(ctx, password)
     build_inventory(ctx)
     build_appointment_services(ctx)
-    write_output(ctx)
+    if args.as_of:
+        continue_data(ctx, args.as_of)
+    write_output(ctx, args.out, args.as_of)
+    if args.as_of:
+        print(f"data as of {args.as_of}, {AS_OF_HOUR}:00")
     for name in LOAD_ORDER:
         print(f"{name:22s} {len(ctx.tables[name][1]):>9,d}")
     print(f"stock pairs below reorder point: {ctx.below_reorder} (engineered: {len(ctx.blocked)})")
     print("demo logins (password = SEED_DEMO_PASSWORD):")
     for line in ctx.demo_logins:
         print(f"  {line}")
-    print(f"generated in {time.monotonic() - started:.1f} s -> {OUT_DIR}")
+    print(f"generated in {time.monotonic() - started:.1f} s -> {args.out}")
 
 
 if __name__ == "__main__":

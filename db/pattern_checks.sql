@@ -1,9 +1,18 @@
 -- Pattern checks for the synthetic AutoCare Türkiye data: one query per demo pattern of the ACH brief.
 -- Read-only; run as loquein_ro, e.g.
 --   docker compose exec -T -e PGPASSWORD=... db psql -h localhost -U loquein_ro -d autocare < db/pattern_checks.sql
+-- Data made with --as-of: add  -v as_of=2027-01-01  so that the periods end on that day.
 \pset footer off
+\if :{?as_of}
+\else
+  \set as_of 2026-11-15
+\endif
+-- first day after the last full year / after the last year with a full November / with a full January-October
+SELECT date_trunc('year', :'as_of'::timestamp)::date                       AS full_years_until,
+       date_trunc('year', :'as_of'::timestamp + interval '1 month')::date  AS novembers_until,
+       date_trunc('year', :'as_of'::timestamp + interval '2 months')::date AS jan_oct_until \gset
 
-\echo '== 1. Seasonality: labour lines per calendar month, full years 2023-2025 (tyres Apr+Nov, AC May-Jun, battery Dec-Jan)'
+\echo '== 1. Seasonality: labour lines per calendar month, full years since 2023 (tyres Apr+Nov, AC May-Jun, battery Dec-Jan)'
 SELECT EXTRACT(MONTH FROM wo.opened_at)::int AS month,
        count(*) FILTER (WHERE sc.category = 'tyres')                                        AS tyres,
        count(*) FILTER (WHERE sc.category = 'ac')                                           AS ac,
@@ -14,7 +23,7 @@ JOIN work_orders wo     ON wo.id = i.work_order_id
 JOIN branches b         ON b.id = wo.branch_id
 JOIN service_catalog sc ON sc.id = i.service_id
 WHERE i.item_type = 'labor' AND wo.status <> 'cancelled'
-  AND wo.opened_at >= '2023-01-01' AND wo.opened_at < '2026-01-01'
+  AND wo.opened_at >= '2023-01-01' AND wo.opened_at < :'full_years_until'
 GROUP BY 1 ORDER BY 1;
 
 \echo '== 1b. AC share of all jobs in May-June by city (strongest in Antalya and Adana)'
@@ -53,7 +62,7 @@ JOIN (SELECT date_trunc('quarter', a.scheduled_for)::date AS quarter,
              round(avg(EXTRACT(EPOCH FROM a.scheduled_for - a.requested_at) / 86400)
                    FILTER (WHERE b.code <> 'ANK-CAN'), 1) AS others_wait_days
       FROM appointments a JOIN branches b ON b.id = a.branch_id
-      WHERE a.channel <> 'walk_in' AND a.scheduled_for >= '2025-01-01' AND a.scheduled_for <= '2026-11-15'
+      WHERE a.channel <> 'walk_in' AND a.scheduled_for >= '2025-01-01' AND a.scheduled_for <= :'as_of'
       GROUP BY 1) w USING (quarter)
 ORDER BY 1;
 
@@ -67,7 +76,7 @@ FROM work_order_items i
 JOIN work_orders wo ON wo.id = i.work_order_id
 JOIN branches b     ON b.id = wo.branch_id
 WHERE i.item_type = 'labor' AND wo.status = 'done'
-  AND wo.closed_at >= timestamptz '2026-11-15 18:00+03' - interval '12 months'
+  AND wo.closed_at >= (:'as_of' || ' 18:00+03')::timestamptz - interval '12 months'
 GROUP BY b.name ORDER BY revenue_per_technician_try DESC;
 
 \echo '== 5. Fleet customers with overdue invoices'
@@ -96,7 +105,7 @@ WITH daily AS (
     JOIN work_orders wo     ON wo.id = i.work_order_id
     JOIN service_catalog sc ON sc.id = i.service_id
     WHERE i.item_type = 'labor' AND sc.category = 'tyres' AND EXTRACT(MONTH FROM wo.opened_at) = 11
-      AND wo.opened_at < '2026-01-01'
+      AND wo.opened_at < :'novembers_until'
     GROUP BY 1
 )
 SELECT EXTRACT(YEAR FROM d.day)::int AS year,
@@ -115,5 +124,6 @@ FROM (SELECT EXTRACT(YEAR FROM opened_at)::int AS year,
              count(*) AS work_orders,
              count(*) FILTER (WHERE EXTRACT(MONTH FROM opened_at) <= 10) AS jan_oct
       FROM work_orders
+      WHERE opened_at < :'jan_oct_until'
       GROUP BY 1) y
 ORDER BY year;
