@@ -79,21 +79,25 @@ Target: Ubuntu 24.04 VM. Details and the Cloudflare tunnel follow in ACH-3.
 3. `docker network create autocare_shared`
 4. Generate and load the data: `python3 -m venv seed/.venv`, install `seed/requirements.txt`,
    `seed/.venv/bin/python seed/generate.py`, `seed/load.sh --yes` (target: under 5 minutes).
+   Later loads over the same server: see "Data as of a day" and "After a load".
 5. `docker compose up -d --build`; check `curl -fsS http://127.0.0.1:3000/health`.
 6. The SQLBuddy Appliance joins `autocare_shared` and connects to `autocare-db:5432` as `loquein_ro`.
 
 ## Database (v2)
 
-**PostgreSQL 16** with synthetic, deterministic data (seed `20261117`, period 2023-01-01 to 2026-11-15).
-No real people, companies, plates or tax numbers.
+**PostgreSQL 16** with synthetic, deterministic data (seed `20261117`, period 2023-01-01 to 2026-11-15, or
+to a later day with `--as-of`). No real people, companies, plates or tax numbers.
 
 | Path | What |
 | --- | --- |
 | `db/schema.sql` | 22 tables with keys, FKs, CHECKs, indexes on FK and date columns, `COMMENT ON` every table and column |
-| `db/roles.sql` | `autocare_app` (DML on the app tables) and `loquein_ro` (SELECT only); passwords from the environment |
+| `db/roles.sql` | `autocare_app` (DML on the app tables) and the read-only login (`loquein_ro`, or `AUTOCARE_RO_ROLE`; SELECT only); passwords from the environment |
+| `db/check_rights.sql` | proves the rights after a load: the read-only login reads every table and nothing more, PUBLIC has nothing (no TEMP) |
 | `db/pattern_checks.sql` | one query per built-in pattern (seasonality, price rises, Çankaya, Bornova, overdue fleets, stock, campaign, growth) |
+| `db/as_of_checks.sql` | checks of a database loaded with `--as-of` data |
 | `seed/generate.py` | data generator (Python 3.12, Faker `tr_TR`), writes gzip COPY files to `seed/out/` (git-ignored) |
-| `seed/load.sh` | (re)creates the `autocare` database in the `db` container and loads everything |
+| `seed/load.sh` | (re)creates the `autocare` database in the `db` container and loads everything, or restores a dump |
+| `seed/test_generate.py`, `seed/test_load.sh` | tests of the generator (no database) and of the loader (throwaway container) |
 | `docker-compose.yml` | `db` (postgres:16 pinned by digest, named volume, no published port; `autocare-db` on the shared network `autocare_shared`), `app`, and the `test` profile |
 
 ### Generate and load
@@ -114,17 +118,79 @@ schema, loads all COPY files in one transaction, resets the identity sequences, 
 of `SEED_DEMO_PASSWORD`; every other seeded web login has `password_hash` NULL and cannot sign in.
 `appointment_services` holds the services of every appointment: chosen in web bookings, and for seeded appointments the labor services of the work order or, for pending, confirmed, cancelled and no-show ones, 1-3 seasonal services at the list price of the scheduled date.
 
+### Data as of a day
+
+Without an option the data ends on 15 November 2026. For a presentation, let it end on the day itself, so that
+"today", "this month" and "last month" have answers:
+
+```bash
+seed/.venv/bin/python seed/generate.py --as-of 2027-01-01     # 10 December 2026 to 31 January 2027
+seed/load.sh --yes
+```
+
+"Now" is noon of that day. Closed work orders, invoices, payments, reviews and stock movements end there; some
+work orders of the last days are still open; the day itself has finished and upcoming appointments; the next 30
+days hold only pending and confirmed ones, fewer with every week. 1 January is a public holiday: that day is
+nearly empty. The patterns go on (winter tyres in November, batteries in December and January, a new price list
+on 1 January 2027, about 15% growth).
+
+The default data is built first and then continued, so its rows keep their ids and values. What does change in
+them, because time passes: the status of the 578 appointments booked for after 15 November, the 20 open work
+orders (closed), open invoices (paid or overdue) and purchase orders (received), all stock levels, the last day
+of the 2026 prices, and, from 1 January 2027 on, the current cost and price of the parts. New customers and
+vehicles start on 17 October, right after the last ones of the default data.
+
+### After a load
+
+A load drops the database `autocare`, and with it every right inside it; the logins and their passwords stay.
+`load.sh` gives the rights back and proves them (`db/check_rights.sql`):
+
+- The read-only login is `loquein_ro`; another name goes into `.env` as `AUTOCARE_RO_ROLE`.
+- An existing read-only login **keeps its password**, because Loquein has it stored. `SQLBUDDY_RO_PASSWORD` is
+  used only when the login does not exist yet, or with `AUTOCARE_RO_SET_PASSWORD=1`.
+- PUBLIC gets neither CONNECT nor TEMP on the new database.
+- Bookings and registrations made through the website since the last load are gone. Make a dump first.
+
+What Loquein needs after every load, in this order:
+
+1. The web app answers: `curl -fsS http://127.0.0.1:3000/health` gives `{"status":"ok"}`.
+2. Rescan: *Connection* > *Schema scan* > **Rescan**, wait for *Succeeded*. The scan signs in as the read-only
+   login and reads every table; questions use the last good scan.
+3. Connection check: *Connection* > *Change connection* > type the password > **Check**. Every check must pass.
+   Leave without saving: nothing has changed.
+4. Ask one question whose answer you know.
+
+Dump, and the way back:
+
+```bash
+docker compose exec -T db pg_dump -U postgres -Fc autocare > ~/autocare.dump
+seed/load.sh --yes --restore ~/autocare.dump     # reads the whole dump first; a broken one changes nothing
+```
+
+### Tests of the data
+
+```bash
+seed/.venv/bin/python seed/test_generate.py                       # ~30 s, no database: default output unchanged
+                                                                  # (seed/default_output.sha256), --as-of rules
+PYTHON=seed/.venv/bin/python seed/test_load.sh                    # ~70 s, throwaway container: load, dump, restore,
+                                                                  # rights, date checks, pattern queries
+```
+
+### Query the database
+
 The database has no published port. To query it from the host:
 
 ```bash
 docker compose exec db psql -U postgres -d autocare
-# as the read-only role, over a password login:
-docker compose exec -e PGPASSWORD=<loquein_ro password> db psql -h localhost -U loquein_ro -d autocare < db/pattern_checks.sql
+# as the read-only role, over a password login (-h db: on localhost the image asks for no password):
+docker compose exec -T -e PGPASSWORD=<loquein_ro password> db psql -h db -U loquein_ro -d autocare < db/pattern_checks.sql
+# with --as-of data add: -v as_of=2027-01-01
 ```
 
 Volumes: 12 branches, 182 employees, 25,000 customers (15% fleet), 32,000 vehicles, 60 services, 800 parts,
 25 suppliers, ~200k appointments, ~160k work orders, ~590k work order lines, ~159k invoices, ~40k reviews,
-plus purchasing and a stock ledger (`stock_levels` = sum of `stock_movements`). About 360 MB in PostgreSQL.
+plus purchasing and a stock ledger (`stock_levels` = sum of `stock_movements`). About 390 MB in PostgreSQL
+(about 405 MB as of 1 January 2027).
 The SQLBuddy Appliance reads it as `loquein_ro` at `autocare-db:5432` on the network `autocare_shared`.
 
 ## Original course project (v1)
